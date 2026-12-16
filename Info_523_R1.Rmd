@@ -1,0 +1,543 @@
+---
+title: "Storm Impact Profile Analysis"
+output: pdf_document
+date: "2026-12-06"
+---
+
+```{r setup, include=FALSE}
+library(showtext)
+knitr::opts_chunk$set(echo = FALSE, warning=FALSE, message=FALSE, 
+                      results='show', fig.show = 'hide')
+
+# Automatically detect and load standard system fonts like Verdana
+font_add(family = "Verdana", regular = "verdana.ttf") 
+
+showtext_auto() 
+```
+
+```{r libraries, include = FALSE}
+library('dplyr')
+library('tidyverse')
+library('ggplot2')
+library('patchwork')
+library('dbscan')
+library('moments')
+library('recipes')
+library('stringr')
+library('forcats')
+library('scales')
+library('scico')
+library('gt')
+
+options(scipen = 999)
+set.seed(42)
+storm_clean <- readRDS(
+  '/Users/kayliehollander/Downloads/NOAA_Storm_Events_Team_Handoff/data/cleaned/noaa_storm_events_2020_2025_cleaned.rds'
+)
+```
+
+```{r initial_cleaning, include = FALSE}
+# ====================================
+#         Initial Data Cleaning
+# ====================================
+
+# Verifying which States the NA Regions apply to
+states_with_no_census_region <- storm_clean |> 
+  filter(is.na(census_region)) |> select(state) |> unique()
+
+# Updating the census region name
+storm_clean <- storm_clean |> 
+  rename(land_or_marine_region = census_region)
+
+great_lakes <- c("ST LAWRENCE R", "LAKE ST CLAIR", "LAKE ONTARIO", 
+                 "LAKE HURON", "LAKE ERIE", "LAKE MICHIGAN", "LAKE SUPERIOR")
+
+# Inputting marine regions into the regions column
+storm_clean <- storm_clean |> 
+  mutate(
+    land_or_marine_region = 
+      case_when(
+        state %in% great_lakes ~ 'Great Lakes',
+        state == "PUERTO RICO" ~ 'Puerto Rico',
+        state == "ATLANTIC SOUTH" ~ 'Atlantic South',
+        state == 'VIRGIN ISLANDS' ~ 'US Virgin Islands',
+        state == "GULF OF MEXICO" ~ "Gulf of Mexico",
+        state == 'ATLANTIC NORTH' ~ 'Atlantic North',
+        state == 'GUAM' ~ 'Guam',
+        state == 'E PACIFIC' ~ 'Eastern Pacific',
+        state == 'AMERICAN SAMOA' ~ 'American Samoa',
+        state == 'HAWAII WATERS' ~ 'Hawaii Waters',
+        state == 'GULF OF ALASKA' ~ 'Gulf of Alaska',
+        state == 'GUAM WATERS' ~ 'Guam Waters',
+        .default = land_or_marine_region
+    )
+  )
+
+
+# Grabbing the columns necessary for analysis
+storm_clean_subset <- 
+  storm_clean |> 
+  select(
+    has_injuries,
+    has_casualties,
+    damage_crops_usd,
+    damage_property_usd,
+    land_or_marine_region,
+    year,
+    event_type) |> 
+  mutate(
+    has_injuries = 
+      case_when(has_injuries == TRUE ~ 1, has_injuries == FALSE ~ 0),
+    has_casualties = 
+      case_when(has_casualties == TRUE ~ 1, has_casualties == FALSE ~ 0)
+  )
+  
+
+# Filtering out the zeros, but keeping rows with zeros if another key column
+# isn't zero (we want to keep pertinent info even if the other rows are zero/na)
+storm_clean_subset <- 
+  storm_clean_subset |> 
+  filter(if_any(c(damage_property_usd, 
+                  damage_crops_usd), ~ !is.na(.x) & .x != 0))
+
+# Roughly 2% of the Census Region is NA, but some of those rows hold real damage
+# At this point I had to go back to the source dataset in order to 
+# re-engineer the Region column
+
+# Checking to see if any NA's remain
+colSums(is.na(storm_clean_subset))
+
+storm_clean_subset <- storm_clean_subset |> 
+  replace_na(list(damage_property_usd = 0, damage_crops_usd = 0))
+
+```
+
+```{r preprocessing, include = FALSE}
+
+# ====================================
+#         Preprocessing
+# ====================================
+
+custom_theme <- theme(
+  panel.grid = element_blank(),
+  panel.background = element_blank(),
+  panel.border = element_rect(color = 'black', fill = NA),
+  panel.grid.major.y = element_line(color = "#e3e1e1", linetype = 2),
+  axis.title.x = element_text(family = "Verdana",
+                              size = 10, margin = margin(t = 0.30, unit = 'in')),
+  axis.title.y = element_text(family = "Verdana",
+                              size = 10, angle = 90,
+                              margin = margin(r = 0.30, l = 0.15, unit = 'in')),
+  plot.title = element_text(family = "Verdana",
+                            size = 12, hjust = 0.5,
+                            margin = margin(b = 0.10, unit = 'in')),
+  legend.position = 'top',
+  legend.title = element_blank()
+)
+
+theme_set(custom_theme)
+
+
+# Visually analyzing the distributions of damage_property_usd and 
+# damage_crops_usd to determine which standardization methods to try
+property_damage <- ggplot(storm_clean_subset, aes(x = damage_property_usd)) +
+  geom_density() + scale_x_log10() +
+  labs(
+    x = 'Property Damge (USD)',
+    y = 'Density'
+  ) 
+
+
+crop_damage <- ggplot(storm_clean_subset, aes(x = damage_crops_usd)) +
+  geom_density() + scale_x_log10() +
+  labs(
+    x = 'Crop Damge (USD)',
+    y = 'Density'
+  )
+
+crop_damage / property_damage
+
+
+# The distributions for both columns illustrate heavy Right Tail Skews so
+# Yeo-Johnson Transformation and Log1P will be the methods to test to treat the 
+# skews
+features_for_clustering_a <- storm_clean_subset |> 
+  select(
+    has_injuries, 
+    has_casualties,
+    damage_property_usd,
+    damage_crops_usd
+  )
+
+clustering_norm_recipe <- recipe(~ ., data = features_for_clustering_a) |> 
+  step_YeoJohnson(damage_property_usd, damage_crops_usd) |> prep()
+
+
+features_for_clustering_unskewed <- bake(clustering_norm_recipe, 
+                                         new_data = NULL)
+
+step_norm_recipe <- recipe(~ ., data = features_for_clustering_unskewed) |> 
+  step_normalize(damage_property_usd, damage_crops_usd) |> prep()
+
+
+features_for_clustering_unskewed <- bake(step_norm_recipe, new_data = NULL)
+
+features_for_clustering_b <- storm_clean_subset |> 
+  select(
+    has_injuries, 
+    has_casualties,
+    damage_property_usd,
+    damage_crops_usd
+  ) |> 
+  mutate(
+    log_property_damage_usd = log1p(damage_property_usd),
+    log_crop_damage_usd = log1p(damage_crops_usd)
+  ) |> 
+  select(-c(damage_property_usd, damage_crops_usd))
+
+# Comparing the residual skews to determine which transformation resulted in
+# the best fit
+skews_test_a <- sapply(features_for_clustering_unskewed, skewness)
+skews_test_b <- sapply(features_for_clustering_b, skewness)
+
+test_a_res <- paste0("Test A, Yeo Johnson Transformation\n",
+    paste(names(skews_test_a), round(skews_test_a, 4), 
+          sep = ": ", collapse = "\n"),  "\n", sep = "")
+
+test_b_res <- paste0("Test B, Log1P (Natural Log)\n",
+    paste(names(skews_test_b), round(skews_test_b, 4), 
+          sep = ": ", collapse = "\n"),  "\n", sep = "")
+
+
+# Yeo-Johnson Transformation resulted in the best unskewed values
+cat(paste0(test_a_res, "\n", test_b_res))
+
+```
+
+```{r clustering, include = FALSE}
+
+# ====================================
+#             Clustering
+# ====================================
+
+clustering_matrix <- as.matrix(features_for_clustering_unskewed)
+
+clusters <- hdbscan(clustering_matrix, minPts = 40)
+
+num_clusters <- max(clusters$cluster)
+
+# Calculates how valid the clusters are
+dbcv_score <- dbcv(clustering_matrix, clusters$cluster, sample = 15000)$score
+
+
+# Adding the clusters back into the original unskewed df
+# CLuster 0 is purely noise
+impact_clusters <- storm_clean_subset |>
+  mutate(cluster = as.factor(clusters$cluster)) |> 
+  filter(cluster != 0)
+```
+
+```{r profile_interpretation, include = FALSE}
+
+# ====================================
+#        Interpreting Clusters
+# ====================================
+
+# Calculates the variables share in the cluster, its overall base rate in
+# the dataset, and its lift
+cluster_composition <- function(cluster_data, var_of_interest) {
+  base_rate <- cluster_data |> 
+    group_by({{var_of_interest}}) |> 
+    summarize(
+      group_total = n(),
+      .groups = 'drop'
+    ) |> 
+    mutate(
+      base_rate = group_total / sum(group_total) 
+    ) |> 
+    select(-group_total)
+  
+  temp <- colnames(base_rate[1])
+  col_name <- str_remove_all(temp, "\"")
+  
+  var_lift_in_cluster <- cluster_data |> 
+    # Counts the total number of rows in each (cluster, var) group
+    count(cluster, {{var_of_interest}}, name = 'cluster_total') |> 
+    group_by(cluster) |> 
+    mutate(
+      # cluster_total / total number of rows in just the cluster group
+      cluster_share = cluster_total / sum(cluster_total) 
+    ) |> 
+    ungroup() |> 
+    left_join(base_rate, 
+              by = col_name) |> 
+    mutate(
+      lift = cluster_share / base_rate
+    )
+  
+  var_lift_in_cluster 
+  
+}
+
+# Reusable function to plot heat maps
+plot_heat_map <- function(cluster_profile, var_of_interest, plot_title) {
+  
+  col_name <- str_remove_all(var_of_interest, '^"|"$')
+
+  heat_plot <- 
+    ggplot(
+      cluster_profile, 
+      aes(x = cluster, y = .data[[col_name]], fill = cluster_share)
+      ) +
+    geom_tile() +
+    geom_text(
+      aes(
+        label = paste0(
+          percent(cluster_share, 1), "\n", sprintf("%.2fx", lift))
+        ),
+      size = 3
+      ) +
+    scale_fill_scico(palette = 'buda', direction = -1) +
+    labs(
+      title = plot_title,
+      x = "Cluster", 
+      y = NULL, 
+      fill = "Share of cluster"
+      )
+  
+  heat_plot
+  
+}
+
+
+
+impact_profiles <- impact_clusters |> 
+  group_by(cluster) |> 
+  summarise(
+    avg_property_damage = mean(damage_property_usd),
+    avg_crop_damage = mean(damage_crops_usd),
+    avg_injury_rate = mean(has_injuries),
+    avg_casualty_rate = mean(has_casualties),
+    profile_count = n() # How common is this profile
+  )
+
+
+# Keeping the top 15 most frequently occurring weather events, with the rest
+# being stored as "Other"
+most_frequent_events <- impact_clusters |> 
+  mutate(
+    event_type = as.character(fct_lump_n(event_type, n = 15))
+  )
+
+# Calculating cluster compositions 
+event_type_profile <- cluster_composition(most_frequent_events, event_type)
+region_profile <- cluster_composition(most_frequent_events, 
+                                      land_or_marine_region)
+
+
+# Grouping each composition df by cluster to plot, and only keeping the largest
+# 4 items in each cluster based on it's cluster_share
+event_cluster_prof_heat_map_df <- event_type_profile |> 
+  group_by(cluster) |> 
+  slice_max(cluster_share, n = 4) |> 
+  ungroup()
+
+region_cluster_prof_heat_map_df <- 
+  region_profile |> 
+  group_by(cluster) |> 
+  slice_max(cluster_share, n = 4) |> 
+  ungroup()
+
+
+region_heat_map <- 
+  plot_heat_map(
+    region_cluster_prof_heat_map_df, 
+    "land_or_marine_region", 
+    "Storm Profile Clusters per Region"
+  )
+
+event_type_heat_map <- 
+  plot_heat_map(
+    event_cluster_prof_heat_map_df, 
+    "event_type", 
+    "Storm Profile Clusters per Event Type"
+  )
+
+
+# Changing the numeric 0/1 indicators to Yes/No
+impact_profiles_formatted <- impact_profiles |> 
+  mutate(
+    avg_injury_rate = case_when(
+      avg_injury_rate == 1 ~ 'Yes',
+      avg_injury_rate == 0 ~ 'No'
+    ),
+    avg_casualty_rate = case_when(
+      avg_casualty_rate == 1 ~ 'Yes',
+      avg_casualty_rate == 0 ~ 'No'
+    )
+  )
+
+
+impact_profile_table <- impact_profiles_formatted |> 
+  gt() |> 
+  tab_options(
+    table.font.size = px(12),
+    latex.use_longtable = TRUE,
+    heading.title.font.size = px(14),
+    heading.align = 'center'
+  ) |> 
+  tab_header(
+    title = 'Storm impact profiles identified using HDBSCAN'
+  ) |> 
+  fmt_currency(
+    columns = c(avg_property_damage, avg_crop_damage),
+    currency = "USD",
+    decimals = 0, 
+    use_seps = TRUE
+    ) |> 
+  cols_label(
+    cluster = "Cluster",
+    avg_property_damage = "Property Damage",
+    avg_crop_damage = 'Crop Damage',
+    avg_injury_rate = 'Injuries Present',
+    avg_casualty_rate = 'Fatalities Present',
+    profile_count = 'Number of Rows in Cluster'
+  ) |> 
+  cols_width(
+    everything() ~ px(100)
+  ) |> 
+  cols_align(
+    align = 'left',
+    columns = c(
+      avg_property_damage, 
+      avg_crop_damage, 
+      avg_injury_rate,
+      avg_casualty_rate, 
+      profile_count )
+  ) |> 
+  opt_table_font(font = "Verdana")
+
+# |> 
+#   fmt_number(
+#     columns = c(avg_property_damage, avg_crop_damage),
+#     scale_by = 1/100000
+#   )
+  
+
+```
+
+## Introduction
+
+This section will be dedicated to answering the following research question:
+Using NOAA Storm Data, what distinct impact profiles emerge, and which storm 
+event types and U.S. Census regions dominate each profile?\
+
+Severe weather events vary considerably in their economic consequences and
+human impacts. Identifying recurring impact profiles may provide insight into 
+how different weather events affect communities and agricultural resources 
+across the United States. This analysis focuses on property damage, crop damage,
+the presence of injuries and casualties, weather event types, and geographic 
+regions. Unsupervised clustering was selected to identify naturally occurring 
+patterns without imposing predefined categories of storm severity.\
+
+## Approach/Methodology\
+
+The first step in answering this question was performing initial data cleaning; 
+this included adding marine regions to the feature-engineered US Census region 
+and transforming the injury and casualty columns from logical to 
+binary numeric indicators.\
+
+The next step was to preprocess the data; for this, a Yeo-Johnson Transformation 
+coupled with Z-Score standardization was applied to the 
+property and crop damage columns. Z-Score standardization was applied
+to reduce the influence of differences in monetary scale\
+
+For the main analysis, Hierarchical Density-Based Spatial Clustering of 
+Applications with Noise (HDBSCAN) was applied with a minimum neighborhood size 
+of 40. HDBSCAN was chosen for its ability to isolate noisy observations into 
+their own cluster and because it forms clusters based on density rather than 
+strict distance thresholds. This latter point was most important given the 
+sparsity of the data; if a distance-based clustering algorithm had been used, 
+then most points would have been misclassified as noise, potentially leading 
+to missed profiles.\
+
+
+\newpage
+
+## Data Analysis and results\
+
+
+**Fig. 1**
+```{r profile_table, echo = FALSE}
+impact_profile_table
+```
+_Note:_ This table outlines the resulting impact profiles, with property and 
+crop damages reported as within-cluster averages.
+
+\
+
+**Fig. 2**
+```{r cluster_heat_maps, echo = FALSE, fig.show = 'asis', fig.align = 'center', fig.width=12, fig.height=6, out.width="100%"}
+region_heat_map | event_type_heat_map
+```
+_Note:_ These heatmaps depict the event types and regions most overrepresented 
+within each cluster, comparing both overall share and lift.
+
+\newpage
+
+
+## Discussion
+
+Prior to discussing analysis results some caveats and limitations should first 
+be noted: cluster 0 was globally omitted due to it being the group that 
+collected all rows which were deemed noise; the Southern region and the 
+Thunderstorm Winds event type were both majority classes for their respective 
+columns, the former having a prevalence rate of 54% and the latter having a rate 
+of 62% in the final data frame used to analyze the clusters. In order to combat 
+this, lift was calculated to show how much that region or event type 
+truly represents that cluster.\
+
+Having said this, Figure 1 reveals five storm impact profiles:\
+1. Large amount of property damage combined with the presence of both 
+injuries and fatalities (Cluster 1)\
+2. Large amount of property damage combined with fatalities (Cluster 2)\
+3. Moderate amount of property damage (Cluster 3)\
+4. Moderate amount of crop damage (Cluster 4)\
+5. High average crop damage combined with a moderate amount 
+of property damage (Cluster 5)\
+
+When broken down further by region and weather event type (Figure 2), two major 
+findings stand out from clusters 1 and 4. The first cluster shows that Winter 
+Weather was the most overrepresented among all other event types with a lift of 
+14.75, but it only accounts for 8% of the rows in that cluster; the Western 
+Region had a similar pattern in cluster one, with a total cluster share of 15% 
+but a lift of 2.01, pointing towards these two being rare but influential 
+characteristics for the cluster. As for the fourth cluster, Drought weather 
+events accounted for 22% of the total cluster share, but it had the largest 
+lift value of 22.45; similarly, the Midwest region accounted for 40% of the 
+total cluster share when sliced by region, but it had a lift of 1.92. From these 
+findings, we can conclude that Winter Weather and the Western region
+are strongly overrepresented in Cluster 1, a profile marked by a large amount of 
+property damage and the ability to result in both injuries and fatalities. 
+In contrast, Cluster 4 is marked by a moderate amount of crop damage but no human 
+casualties. It is also distinguished by a heavy overrepresentation of 
+Drought and, to a lesser degree, the Midwest region.\
+
+\newpage
+
+## Code
+
+```{r libraries, echo = TRUE, eval = FALSE}
+```
+```{r preprocessing, echo = TRUE, eval = FALSE}
+```
+```{r clustering, echo = TRUE, eval = FALSE}
+```
+```{r profile_interpretation, echo = TRUE, eval = FALSE}
+```
+```{r damage_plots_before, echo = TRUE, eval = FALSE}
+```
+```{r cluster_heat_maps, echo = TRUE, eval = FALSE}
+```
+```{r profile_table, echo = TRUE, eval = FALSE}
+```
