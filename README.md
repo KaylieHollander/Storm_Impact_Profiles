@@ -1,6 +1,6 @@
 # Storm Impact Profile Analysis
 ------------
-This project was performed as a group assignment for the Info 523 Data Mining final project. Another group member performed the initial data cleaning and exploratory analysis, including creating the feature-engineered columns `has_injuries`, `has_casualties`, `damage_crops_usd`, and `damage_property_usd`. Unless noted above all code, analysis, documentation, and the research question presented in this repository are my own work. 
+This project was performed as a group assignment for the Info 523 Data Mining final project. Another group member performed the initial data cleaning and exploratory analysis, including creating the feature-engineered columns `has_injuries`, `has_casualties`, `damage_crops_usd`, and `damage_property_usd`. That said, all code, analysis, documentation, and the research question presented in this repository are my own work. 
 
 ### Data Source
 --------------
